@@ -6,7 +6,7 @@ use crate::schemas::{LoginLinkResponse, UserResponse};
 use crate::storage::Storage;
 use crate::{
     ACCESS_TOKEN_TTL_SECONDS, AppError, AppRole, AppState, AuthContext, EnsembleRole,
-    LOGIN_LINK_TTL_MINUTES,
+    LAST_SEEN_UPDATE_INTERVAL_SECONDS, LOGIN_LINK_TTL_MINUTES,
 };
 use axum::http::{HeaderMap, header};
 use chrono::{SecondsFormat, Utc};
@@ -14,6 +14,7 @@ use diesel::OptionalExtension;
 use diesel::prelude::*;
 use diesel_async::RunQueryDsl;
 use fumen_core::auth as core_auth;
+use fumen_core::format_timestamp;
 use std::collections::HashSet;
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -66,18 +67,33 @@ pub(crate) async fn find_session_by_token(
         .optional()?)
 }
 
-pub(crate) async fn find_user_last_login_at(
-    db: &DbPool,
-    user_id: &str,
-) -> Result<Option<String>, AppError> {
+/// Records user activity, writing at most once per `LAST_SEEN_UPDATE_INTERVAL_SECONDS`.
+async fn touch_user_last_seen(db: &DbPool, user: &UserRecord) -> Result<(), AppError> {
+    let now = Utc::now();
+    // Stored timestamps share the same fixed-width UTC format, so they compare as text.
+    let stale_before =
+        format_timestamp(now - chrono::Duration::seconds(LAST_SEEN_UPDATE_INTERVAL_SECONDS));
+    if user
+        .last_seen_at
+        .as_deref()
+        .is_some_and(|last_seen_at| last_seen_at > stale_before.as_str())
+    {
+        return Ok(());
+    }
+
     let mut conn = db.get().await?;
-    Ok(user_sessions::table
-        .filter(user_sessions::user_id.eq(user_id))
-        .order(user_sessions::created_at.desc())
-        .select(user_sessions::created_at)
-        .first::<String>(&mut conn)
-        .await
-        .optional()?)
+    // Re-check staleness in the query so concurrent requests do not all write.
+    diesel::update(
+        users::table.find(&user.id).filter(
+            users::last_seen_at
+                .is_null()
+                .or(users::last_seen_at.le(&stale_before)),
+        ),
+    )
+    .set(users::last_seen_at.eq(Some(format_timestamp(now))))
+    .execute(&mut conn)
+    .await?;
+    Ok(())
 }
 
 pub(crate) async fn require_user_session(
@@ -106,6 +122,11 @@ pub(crate) async fn require_user_session(
     let user = find_user_by_username(&state.db_rw, &claims.sub)
         .await?
         .ok_or_else(|| AppError::unauthorized("User not found"))?;
+
+    // Activity tracking is best effort and must not fail the request.
+    if let Err(error) = touch_user_last_seen(&state.db_rw, &user).await {
+        tracing::warn!(user_id = %user.id, ?error, "failed to update user last seen");
+    }
 
     Ok((user, session, claims.exp))
 }

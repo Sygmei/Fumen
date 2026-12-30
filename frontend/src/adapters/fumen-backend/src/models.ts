@@ -124,7 +124,7 @@ export interface AdminUploadMusicMultipartRequest {
 
 
 export interface AdminUserMetadataResponse {
-  last_login_at?: string | null;
+  last_seen_at?: string | null;
   score_playtimes: AdminUserScorePlaytimeResponse[];
   total_playtime_seconds: number;
 }

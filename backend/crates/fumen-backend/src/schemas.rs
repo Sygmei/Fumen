@@ -196,7 +196,7 @@ pub struct AdminUserScorePlaytimeResponse {
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct AdminUserMetadataResponse {
-    pub last_login_at: Option<String>,
+    pub last_seen_at: Option<String>,
     pub total_playtime_seconds: f64,
     pub score_playtimes: Vec<AdminUserScorePlaytimeResponse>,
 }

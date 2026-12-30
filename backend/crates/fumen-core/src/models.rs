@@ -155,6 +155,8 @@ pub struct UserRecord {
     pub avatar_image_key: Option<String>,
     #[diesel(sql_type = Nullable<Text>)]
     pub created_by_user_id: Option<String>,
+    #[diesel(sql_type = Nullable<Text>)]
+    pub last_seen_at: Option<String>,
 }
 
 #[derive(Clone, Debug, Queryable, QueryableByName, Selectable, Identifiable, Associations)]

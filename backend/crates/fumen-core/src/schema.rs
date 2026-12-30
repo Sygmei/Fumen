@@ -149,6 +149,7 @@ diesel::table! {
         display_name -> Nullable<Text>,
         avatar_image_key -> Nullable<Text>,
         created_by_user_id -> Nullable<Text>,
+        last_seen_at -> Nullable<Text>,
     }
 }
 

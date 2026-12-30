@@ -62,6 +62,7 @@ pub async fn ensure_superadmin_user(db: &DbPool, config: &AppConfig) -> Result<U
         display_name: None,
         avatar_image_key: None,
         created_by_user_id: None,
+        last_seen_at: None,
     };
 
     diesel::insert_into(users::table)

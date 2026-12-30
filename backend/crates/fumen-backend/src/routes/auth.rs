@@ -1,5 +1,5 @@
 use crate::models::NewUserSession;
-use crate::schema::{user_login_links, user_sessions};
+use crate::schema::{user_login_links, user_sessions, users};
 use crate::schemas::{
     AccessTokenRefreshResponse, AuthTokenResponse, ErrorResponse, ExchangeLoginTokenRequest,
     RefreshTokenRequest,
@@ -76,6 +76,11 @@ pub(crate) async fn exchange_login_token(
                         created_at: &now,
                         expires_at: None,
                     })
+                    .execute(tx)
+                    .await?;
+
+                diesel::update(users::table.find(&user_id))
+                    .set(users::last_seen_at.eq(Some(&now)))
                     .execute(tx)
                     .await?;
 

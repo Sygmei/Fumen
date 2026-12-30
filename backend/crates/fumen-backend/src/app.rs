@@ -14,6 +14,8 @@ use std::collections::HashSet;
 
 pub(crate) const LOGIN_LINK_TTL_MINUTES: i64 = 5;
 pub(crate) const ACCESS_TOKEN_TTL_SECONDS: i64 = 86400;
+/// Minimum age of a user's `last_seen_at` before a request refreshes it.
+pub(crate) const LAST_SEEN_UPDATE_INTERVAL_SECONDS: i64 = 300;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AppRole {

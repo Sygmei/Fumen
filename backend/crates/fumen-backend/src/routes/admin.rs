@@ -340,6 +340,7 @@ pub(crate) async fn admin_create_user(
         is_superadmin: requested_role == AppRole::Superadmin,
         role: requested_role.as_str().to_owned(),
         created_by_user_id: Some(auth_context.user.id.clone()),
+        last_seen_at: None,
     };
 
     let mut conn = state.db_rw.get().await?;
@@ -422,7 +423,6 @@ pub(crate) async fn admin_user_metadata(
     let user = auth::find_user_by_id(&state.db_rw, &id)
         .await?
         .ok_or_else(|| AppError::not_found("User not found"))?;
-    let last_login_at = auth::find_user_last_login_at(&state.db_rw, &user.id).await?;
     let (total_playtime_seconds, score_playtimes) =
         music::build_admin_user_metadata_playtime_response(
             &state.config,
@@ -433,7 +433,7 @@ pub(crate) async fn admin_user_metadata(
         .await?;
 
     Ok(Json(AdminUserMetadataResponse {
-        last_login_at,
+        last_seen_at: user.last_seen_at,
         total_playtime_seconds,
         score_playtimes,
     }))

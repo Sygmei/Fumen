@@ -103,9 +103,9 @@ pub mod storage {
 
 pub(crate) use app::{
     ACCESS_TOKEN_TTL_SECONDS, AppError, AppRole, AppState, AuthContext, EnsembleRole,
-    LOGIN_LINK_TTL_MINUTES, ensure_membership_entities_exist, generate_public_token,
-    normalize_music_icon, normalize_name, normalize_public_id, parse_quality_profile,
-    sanitize_content_disposition,
+    LAST_SEEN_UPDATE_INTERVAL_SECONDS, LOGIN_LINK_TTL_MINUTES, ensure_membership_entities_exist,
+    generate_public_token, normalize_music_icon, normalize_name, normalize_public_id,
+    parse_quality_profile, sanitize_content_disposition,
 };
 pub(crate) use fumen_core::{
     generate_auth_token, normalize_username, sanitize_filename, utc_now_string,

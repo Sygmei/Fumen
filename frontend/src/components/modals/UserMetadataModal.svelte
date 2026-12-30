@@ -63,10 +63,10 @@
 >
     <div class="admin-user-metadata-summary">
         <article class="admin-user-metadata-stat">
-            <span>Last login</span>
+            <span>Last seen</span>
             <strong>
-                {metadata?.last_login_at
-                    ? prettyDate(metadata.last_login_at)
+                {metadata?.last_seen_at
+                    ? prettyDate(metadata.last_seen_at)
                     : metadataLoading
                         ? "Loading..."
                         : "Never"}
