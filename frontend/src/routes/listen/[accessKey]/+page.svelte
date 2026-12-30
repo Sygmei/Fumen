@@ -4,6 +4,7 @@
     import type {
         PublicMusicResponse as PublicMusic,
         ScoreAnnotationResponse,
+        StemInfo,
     } from "$backend/models";
     import {
         ApiError,
@@ -13,6 +14,7 @@
     } from "$lib/auth-client";
     import { StemMixerPlayer, type StemTrack } from "$lib/stem-mixer";
     import {
+        loadScoreEngine,
         ScoreViewer,
         type ScoreAnnotationAnchor,
         type ScoreAnnotationContext,
@@ -143,6 +145,7 @@
 
     let stemPlayer = $state<StemMixerPlayer | null>(null);
     let stemPlaybackReady = $state(false);
+    let stemsBuffering = $state(false);
     let mixerTracks = $state<StemTrack[]>([]);
     let midiLoading = $state(false);
     let midiPlayerError = $state("");
@@ -792,6 +795,14 @@
         playtimePending = {};
         playtimeReportingDisabled = false;
 
+        // Needed for nearly every score: fetch alongside the metadata instead of
+        // discovering them one after the other.
+        void loadScoreEngine().catch(() => {});
+        const stemsRequest = publicApiClient.publicMusicStems(
+            encodeURIComponent(key),
+        );
+        stemsRequest.catch(() => {});
+
         try {
             const music = await publicApiClient.publicMusic(
                 encodeURIComponent(key),
@@ -806,6 +817,20 @@
             mixerRequested = false;
 
             let scoreTask: Promise<void> = Promise.resolve();
+            let stemsTask: Promise<void> | null = null;
+            const startStems = (): Promise<void> => {
+                mixerRequested = true;
+                if (stemsTask || music.stems_status !== "ready") {
+                    return Promise.resolve();
+                }
+                return new Promise((requestsSent) => {
+                    stemsTask = loadStemMixer(
+                        stemsRequest,
+                        () => scoreTask,
+                        requestsSent,
+                    );
+                });
+            };
             if (music.musicxml_url && scoreContainer) {
                 scoreLoading = true;
                 const sv = new ScoreViewer(scoreContainer);
@@ -819,7 +844,9 @@
                 };
                 scoreViewer = sv;
                 scoreTask = sv
-                    .load(music.musicxml_url)
+                    // The score itself is small, so it gets the connection to
+                    // itself; stems then download while it is being rendered.
+                    .load(music.musicxml_url, startStems)
                     .then(() => {
                         scoreLoaded = true;
                     })
@@ -838,10 +865,8 @@
             await scoreTask;
             void loadAnnotations(key);
 
-            mixerRequested = true;
-            if (music.stems_status === "ready") {
-                await loadStemMixer(key);
-            }
+            void startStems();
+            await stemsTask;
         } catch (error) {
             publicError =
                 error instanceof Error
@@ -863,6 +888,7 @@
         globalVolume = 1.0;
         mixerTracks = [];
         stemPlaybackReady = false;
+        stemsBuffering = false;
         midiLoading = false;
         midiPlayerError = "";
         soloedTrackIds = new Set();
@@ -882,38 +908,60 @@
         clearAnnotationState();
     }
 
-    async function loadStemMixer(key: string) {
+    async function loadStemMixer(
+        stemsRequest: Promise<StemInfo[]>,
+        scoreSettled: () => Promise<void>,
+        onRequestsSent: () => void,
+    ) {
         midiLoading = true;
         midiPlayerError = "";
         stemPlaybackReady = false;
         stemLoadProgress = 0;
 
         try {
-            const stems = await publicApiClient.publicMusicStems(
-                encodeURIComponent(key),
-            );
+            const stems = await stemsRequest;
             if (stems.length === 0) {
                 midiPlayerError = "No stems available for this score";
                 return;
             }
 
-            stemPlayer = new StemMixerPlayer();
-            const loaded = await stemPlayer.loadStems(
+            const player = new StemMixerPlayer();
+            stemPlayer = player;
+            const loaded = await player.loadStems(
                 stems.map((stem) => ({
                     id: String(stem.track_index),
                     name: stem.track_name,
                     instrumentName: stem.instrument_name,
                     fullStemUrl: stem.full_stem_url,
-                    durationSeconds: stem.duration_seconds,
+                    sizeBytes: stem.size_bytes ?? 0,
                 })),
-                (progress) => {
-                    stemLoadProgress = progress;
+                {
+                    onRequestsSent,
+                    onProgress: (progress) => {
+                        stemLoadProgress = progress;
+                    },
+                    onBufferingChange: (buffering) => {
+                        capturePlaytimeSlice();
+                        stemsBuffering = buffering;
+                    },
+                    onDurationChange: (duration) => {
+                        playbackDuration = duration;
+                    },
+                    onError: (error) => {
+                        void pausePlayback();
+                        midiPlayerError =
+                            error instanceof Error
+                                ? error.message
+                                : "Unable to load the rest of the stems";
+                    },
                 },
             );
-            stemPlayer.setLevelMultiplier(15);
-            stemPlaybackReady = stemPlayer.isReadyToPlay();
+            // The count-in and cursor need the score's tempo map.
+            await scoreSettled();
+            player.setLevelMultiplier(15);
+            stemPlaybackReady = player.isReadyToPlay();
             mixerTracks = loaded.tracks;
-            playbackDuration = loaded.duration;
+            playbackDuration = player.getDuration();
             playbackPosition = 0;
             playbackState = "stopped";
             updateMediaSessionState(true);
@@ -924,6 +972,7 @@
                     : "Unable to prepare stem playback";
         } finally {
             midiLoading = false;
+            onRequestsSent();
         }
     }
 
@@ -1221,6 +1270,7 @@
     function capturePlaytimeSlice() {
         if (
             playbackState !== "playing" ||
+            stemsBuffering ||
             !publicMusic ||
             !hasAuth() ||
             playtimeReportingDisabled
@@ -1571,6 +1621,8 @@
                         class="playbar"
                         class:is-playing={playbackState === "playing" ||
                             playbackState === "counting-in"}
+                        class:is-buffering={stemsBuffering}
+                        aria-busy={stemsBuffering}
                     >
                         <button
                             class="playbar-btn playbar-play"

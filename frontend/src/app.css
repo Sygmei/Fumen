@@ -3256,6 +3256,16 @@ h3 {
   animation: playbar-pulse 2.2s ease-in-out infinite;
 }
 
+.playbar.is-buffering .playbar-track {
+  animation: playbar-buffering 1s ease-in-out infinite alternate;
+}
+
+@keyframes playbar-buffering {
+  to {
+    opacity: 0.35;
+  }
+}
+
 .playbar-stop {
   background: rgba(255, 255, 255, 0.07);
   color: rgba(255, 255, 255, 0.55);
@@ -3293,13 +3303,13 @@ h3 {
 .playbar-track::-webkit-slider-runnable-track {
   height: 4px;
   border-radius: 0;
-  background: rgba(255, 255, 255, 0.12);
+  background: linear-gradient(to right, rgba(255, 255, 255, 0.3) var(--load-pct, 0%), rgba(255, 255, 255, 0.12) var(--load-pct, 0%));
 }
 
 .playbar-track::-moz-range-track {
   height: 4px;
   border-radius: 0;
-  background: rgba(255, 255, 255, 0.12);
+  background: linear-gradient(to right, rgba(255, 255, 255, 0.3) var(--load-pct, 0%), rgba(255, 255, 255, 0.12) var(--load-pct, 0%));
 }
 
 .playbar-track::-moz-range-progress {

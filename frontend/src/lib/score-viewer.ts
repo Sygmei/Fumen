@@ -100,6 +100,11 @@ export interface ScoreSystemInfo {
   heightPx: number
 }
 
+/** Loads the engraving library; call early so it downloads alongside other data. */
+export function loadScoreEngine() {
+  return import('opensheetmusicdisplay')
+}
+
 export class ScoreViewer {
   private osmd: OSMD = null
   private timeMap: TimeEntry[] = []
@@ -140,7 +145,15 @@ export class ScoreViewer {
     this.zoom = viewportWidth <= 840 ? 0.26 : 0.35
   }
 
-  async load(musicXmlUrl: string): Promise<void> {
+  /**
+   * `onDownloaded` runs once nothing more is needed from the network, before
+   * rendering starts to occupy the main thread.
+   */
+  async load(musicXmlUrl: string, onDownloaded?: () => Promise<void> | void): Promise<void> {
+    const engine = loadScoreEngine()
+    // Reported by the await below; avoids an unhandled rejection until then.
+    engine.catch(() => {})
+
     const response = await fetch(musicXmlUrl)
     if (!response.ok) {
       throw new Error(`Failed to fetch MusicXML: HTTP ${response.status}`)
@@ -152,11 +165,15 @@ export class ScoreViewer {
         `MusicXML URL returned HTML instead of XML: ${response.url}. Check that frontend asset URLs point to the backend API origin.`,
       )
     }
+    const { OpenSheetMusicDisplay } = await engine
+    await onDownloaded?.()
+
     xmlText = stripUnsupportedElements(xmlText)
-    this.measureMetadata = this.extractMeasureMetadata(xmlText)
-    this.meterInfo = this.measureMetadata[0]?.meter ?? this.extractMeterInfo(xmlText)
-    this.measureTempoMap = this.buildMeasureTempoMap(xmlText)
-    this.measureFermataAdjustments = this.buildMeasureFermataAdjustmentMap(xmlText)
+    const xmlDocument = parseScoreXml(xmlText)
+    this.measureMetadata = this.extractMeasureMetadata(xmlDocument)
+    this.meterInfo = this.measureMetadata[0]?.meter ?? this.extractMeterInfo(xmlDocument)
+    this.measureTempoMap = this.buildMeasureTempoMap(xmlDocument)
+    this.measureFermataAdjustments = this.buildMeasureFermataAdjustmentMap(xmlDocument)
     this.countInInfo = {
       bpm: this.initialTempo.bpm,
       beatsPerBar: this.meterInfo.beatsPerBar,
@@ -164,8 +181,6 @@ export class ScoreViewer {
       leadInBeats: Math.max(1, Math.round(this.meterInfo.beatsPerBar)),
       pickupBeats: 0,
     }
-
-    const { OpenSheetMusicDisplay } = await import('opensheetmusicdisplay')
 
     this.osmd = new OpenSheetMusicDisplay(
       this.container,
@@ -246,6 +261,7 @@ export class ScoreViewer {
       // cursor, which truncates our time map on scores whose upper staves go
       // silent before lower staves do.
       cursor.SkipInvisibleNotes = false
+      this.reuseCursorImage(cursor)
 
       // buildTimeMap also builds systemMap from cursor element pixel positions.
       // height:auto + overflow:visible (set above) must be in effect here so
@@ -264,6 +280,23 @@ export class ScoreViewer {
     } catch (cursorErr) {
       console.warn('[ScoreViewer] cursor init failed (non-fatal):', cursorErr)
       this.container.style.overflow = 'hidden'
+    }
+  }
+
+  /**
+   * OSMD means to redraw the cursor image only when its options change, but the
+   * check never matches, so it encodes a new PNG on every single step.  Skip the
+   * redraw unless something that affects the image changed.
+   */
+  private reuseCursorImage(cursor: OSMD): void {
+    if (typeof cursor.updateStyle !== 'function') return
+    const updateStyle = cursor.updateStyle.bind(cursor)
+    let drawn = ''
+    cursor.updateStyle = (width: number, options?: unknown) => {
+      const wanted = JSON.stringify([cursor.cursorElement?.width, options ?? cursor.cursorOptions])
+      if (wanted === drawn) return
+      drawn = wanted
+      updateStyle(width, options)
     }
   }
 
@@ -1204,14 +1237,13 @@ export class ScoreViewer {
     return anchor
   }
 
-  private buildMeasureTempoMap(xmlText: string): Map<number, TempoInfo> {
+  private buildMeasureTempoMap(doc: Document | null): Map<number, TempoInfo> {
     const result = new Map<number, TempoInfo>()
     const defaultTempo = { bpm: 120, beatUnitWholeNotes: 0.25 }
     result.set(0, defaultTempo)
     this.initialTempo = defaultTempo
     try {
-      const doc = new DOMParser().parseFromString(xmlText, 'application/xml')
-      if (doc.querySelector('parsererror')) {
+      if (!doc) {
         return result
       }
 
@@ -1236,12 +1268,11 @@ export class ScoreViewer {
     return result
   }
 
-  private buildMeasureFermataAdjustmentMap(xmlText: string): Map<number, FermataAdjustment> {
+  private buildMeasureFermataAdjustmentMap(doc: Document | null): Map<number, FermataAdjustment> {
     const result = new Map<number, FermataAdjustment>()
 
     try {
-      const doc = new DOMParser().parseFromString(xmlText, 'application/xml')
-      if (doc.querySelector('parsererror')) {
+      if (!doc) {
         return result
       }
 
@@ -1308,13 +1339,12 @@ export class ScoreViewer {
     return labels
   }
 
-  private extractMeasureMetadata(xmlText: string): MeasureMetadata[] {
+  private extractMeasureMetadata(doc: Document | null): MeasureMetadata[] {
     const result: MeasureMetadata[] = []
     let currentMeter: MeterInfo = { beatsPerBar: 4, beatUnitWholeNotes: 0.25 }
 
     try {
-      const doc = new DOMParser().parseFromString(xmlText, 'application/xml')
-      if (doc.querySelector('parsererror')) {
+      if (!doc) {
         return result
       }
 
@@ -1357,11 +1387,10 @@ export class ScoreViewer {
     return result
   }
 
-  private extractMeterInfo(xmlText: string): MeterInfo {
+  private extractMeterInfo(doc: Document | null): MeterInfo {
     const result: MeterInfo = { beatsPerBar: 4, beatUnitWholeNotes: 0.25 }
     try {
-      const doc = new DOMParser().parseFromString(xmlText, 'application/xml')
-      if (doc.querySelector('parsererror')) {
+      if (!doc) {
         return result
       }
 
@@ -1706,6 +1735,11 @@ export class ScoreViewer {
     this.currentStep = 0
     this.container.innerHTML = ''
   }
+}
+
+function parseScoreXml(xmlText: string): Document | null {
+  const doc = new DOMParser().parseFromString(xmlText, 'application/xml')
+  return doc.querySelector('parsererror') ? null : doc
 }
 
 /**

@@ -294,6 +294,7 @@ export interface StemInfo {
   duration_seconds: number;
   full_stem_url: string;
   instrument_name: string;
+  size_bytes: number;
   track_index: number;
   track_name: string;
 }

@@ -814,6 +814,7 @@ pub(crate) async fn build_public_stem_infos(
             track_name: stem.track_name,
             instrument_name: stem.instrument_name,
             full_stem_url,
+            size_bytes: stem.size_bytes,
             duration_seconds: 0.0,
             drum_map: stem
                 .drum_map_json

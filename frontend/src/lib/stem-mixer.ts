@@ -1,3 +1,6 @@
+import { OPUS_SAMPLE_RATE } from './ogg-opus'
+import { StemDownloader, type StemDownload } from './stem-downloader'
+
 export type StemTrack = {
   id: string
   name: string
@@ -16,18 +19,43 @@ type StemSource = {
   name: string
   instrumentName: string
   fullStemUrl: string
-  durationSeconds: number
+  /** 0 when unknown. */
+  sizeBytes: number
+}
+
+export type StemLoadEvents = {
+  /** The first downloads are on their way and no longer need the main thread. */
+  onRequestsSent?: () => void
+  /** Fraction of the score that can be played without waiting. */
+  onProgress?: (progress: number) => void
+  /** Playback paused itself to wait for the network, or resumed. */
+  onBufferingChange?: (buffering: boolean) => void
+  /** The exact duration became known after loading returned. */
+  onDurationChange?: (duration: number) => void
+  /** Downloading failed after loading returned. */
+  onError?: (error: unknown) => void
+}
+
+type AudioSegment = {
+  startFrame: number
+  buffer: AudioBuffer
 }
 
 type InternalTrack = {
   meta: StemSource
-  buffer: AudioBuffer
+  download: StemDownload
+  /** Consecutive pieces of decoded audio, in order. */
+  segments: AudioSegment[]
+  decodedFrames: number
+  /** Every byte was downloaded and decoded. */
+  complete: boolean
+  decoding: boolean
   gain: GainNode
   analyser: AnalyserNode
   analyserData: Uint8Array<ArrayBuffer>
-  // Created fresh on every play(); null when paused/stopped.
+  // Created fresh on every play(); empty when paused/stopped.
   // AudioBufferSourceNode cannot be reused after stop().
-  sourceNode: AudioBufferSourceNode | null
+  sourceNodes: AudioBufferSourceNode[]
   volume: number
   muted: boolean
 }
@@ -36,6 +64,14 @@ export class StemMixerPlayer {
   // Small lookahead so all source nodes are scheduled before the start time
   // arrives.  50 ms is imperceptible but gives the browser enough runway.
   private static readonly START_LOOKAHEAD_SECONDS = 0.05
+  /** Decoded audio required ahead of the playhead before (re)starting. */
+  private static readonly MIN_BUFFER_SECONDS = 4
+  /** Playback pauses itself when less than this is left. */
+  private static readonly STALL_THRESHOLD_SECONDS = 0.3
+  private static readonly BUFFER_CHECK_INTERVAL_MS = 100
+  private static readonly MIN_SEGMENT_SECONDS = 2
+  private static readonly MAX_SEGMENT_SECONDS = 20
+  private static readonly MAX_PARALLEL_DECODES = 8
 
   private context: AudioContext | null = null
   private tracks = new Map<string, InternalTrack>()
@@ -49,99 +85,77 @@ export class StemMixerPlayer {
   // ran).  Used as the single authoritative clock; no per-track clocks exist.
   private _contextTimeAtStart = 0
   private countInNodes: OscillatorNode[] = []
+  private downloader: StemDownloader | null = null
+  private events: StemLoadEvents = {}
+  private activeDecodes = 0
+  private notifyLoadStep: (() => void) | null = null
+  private failure: { error: unknown } | null = null
+  private isBuffering = false
+  private bufferTimer: number | null = null
 
-  async loadStems(stems: StemSource[], onProgress?: (progress: number) => void): Promise<LoadedStems> {
+  /**
+   * Resolves as soon as playback can start without being interrupted, given the
+   * measured download speed.  The remaining audio keeps loading in background.
+   */
+  async loadStems(stems: StemSource[], events: StemLoadEvents = {}): Promise<LoadedStems> {
     await this.dispose()
 
-    this.context = new AudioContext()
-    this._duration = 0
-    this._isReadyToPlay = false
+    // Segments are cut on 48 kHz sample boundaries.  Running the context at the
+    // same rate avoids resampling them one by one, which would be audible.
+    const context = new AudioContext({ sampleRate: OPUS_SAMPLE_RATE })
+    this.context = context
+    this.events = events
 
-    // Per-stem byte counters for progress reporting.
-    type StemBytes = { loaded: number; total: number }
-    const stemBytes = new Map<string, StemBytes>(stems.map((s) => [s.id, { loaded: 0, total: 0 }]))
+    const downloader = new StemDownloader(
+      stems.map((stem) => ({
+        name: stem.name,
+        url: stem.fullStemUrl,
+        sizeBytes: stem.sizeBytes,
+      })),
+      () => {
+        if (this.downloader === downloader) this._onLoadStep()
+      },
+    )
+    this.downloader = downloader
 
-    const reportProgress = () => {
-      if (!onProgress) return
-      const all = [...stemBytes.values()]
-      const totalBytes = all.reduce((s, p) => s + p.total, 0)
-      const loadedBytes = all.reduce((s, p) => s + p.loaded, 0)
-      if (totalBytes > 0) {
-        onProgress(Math.min(1, loadedBytes / totalBytes))
-      } else {
-        // No Content-Length headers — report by count of fully-loaded stems.
-        const done = all.filter((p) => p.loaded > 0 && p.loaded === p.total).length
-        onProgress(done / stems.length)
-      }
-    }
-
-    // Fetch and decode all stems in parallel.  AudioBufferSourceNode requires
-    // the full decoded PCM in memory; in exchange we get sample-accurate start
-    // and zero per-element clock skew.
-    await Promise.all(stems.map(async (stem) => {
-      const response = await fetch(stem.fullStemUrl)
-      if (!response.ok) {
-        throw new Error(`Failed to fetch stem "${stem.name}": HTTP ${response.status}`)
-      }
-
-      const contentLength = Number(response.headers.get('Content-Length') ?? '0')
-      stemBytes.set(stem.id, { loaded: 0, total: contentLength })
-      reportProgress()
-
-      // Stream the response body so we can count bytes as they arrive.
-      let arrayBuffer: ArrayBuffer
-      if (response.body && contentLength > 0) {
-        const reader = response.body.getReader()
-        const chunks: BlobPart[] = []
-        let received = 0
-        while (true) {
-          const { done, value } = await reader.read()
-          if (done) break
-          chunks.push(value.slice().buffer)
-          received += value.byteLength
-          stemBytes.set(stem.id, { loaded: received, total: contentLength })
-          reportProgress()
-        }
-        arrayBuffer = await new Blob(chunks).arrayBuffer()
-      } else {
-        // Fallback: no streaming (no Content-Length or no body stream).
-        arrayBuffer = await response.arrayBuffer()
-        const size = arrayBuffer.byteLength
-        stemBytes.set(stem.id, { loaded: size, total: size })
-        reportProgress()
-      }
-
-      // decodeAudioData runs in a worker thread; multiple parallel calls are fine.
-      const buffer = await this.context!.decodeAudioData(arrayBuffer)
-
-      const gain = this.context!.createGain()
+    stems.forEach((stem, index) => {
+      const gain = context.createGain()
       gain.gain.value = 1
-      const analyser = this.context!.createAnalyser()
+      const analyser = context.createAnalyser()
       analyser.fftSize = 1024
       analyser.smoothingTimeConstant = 0.6
 
       // gain -> analyser -> destination stays wired for the lifetime of the
-      // AudioContext.  The transient sourceNode plugs into gain on each play().
+      // AudioContext.  The transient source nodes plug into gain on each play().
       gain.connect(analyser)
-      analyser.connect(this.context!.destination)
+      analyser.connect(context.destination)
 
       this.tracks.set(stem.id, {
         meta: stem,
-        buffer,
+        download: downloader.downloads[index],
+        segments: [],
+        decodedFrames: 0,
+        complete: false,
+        decoding: false,
         gain,
         analyser,
         analyserData: new Uint8Array(analyser.fftSize) as Uint8Array<ArrayBuffer>,
-        sourceNode: null,
+        sourceNodes: [],
         volume: 1,
         muted: false,
       })
-    }))
+    })
 
-    this._duration = Math.max(
-      0,
-      ...[...this.tracks.values()].map((track) => track.buffer.duration),
-    )
+    downloader.run(events.onRequestsSent).catch((error: unknown) => {
+      if (this.downloader === downloader) this._fail(error)
+    })
 
+    while (!this._canPlayFrom(0)) {
+      await new Promise<void>((resolve) => { this.notifyLoadStep = resolve })
+      if (this.downloader !== downloader) throw new Error('Stem loading was cancelled')
+      // Read through a method: the field changes while this function waits.
+      this._throwIfFailed()
+    }
     this._isReadyToPlay = true
 
     return {
@@ -178,57 +192,55 @@ export class StemMixerPlayer {
       )
     }
 
-    // Schedule every track to start at exactly the same AudioContext time.
+    // Schedule every track against exactly the same AudioContext time.
     // AudioBufferSourceNode.start(when, offset) is sample-accurate: all tracks
     // begin on the same audio-engine clock tick regardless of JS event-loop
-    // timing, eliminating any inter-track drift at the source.
-    const startAt = musicStartAt
-    const offset = Math.max(0, Math.min(this._playbackOffset, this._duration))
-
-    for (const track of this.tracks.values()) {
-      this._releaseSourceNode(track)
-
-      if (offset >= track.buffer.duration) {
-        // Track is shorter than the seek position -- nothing to schedule.
-        // Silence flows naturally through the persistent gain/analyser chain.
-        continue
-      }
-
-      const sourceNode = this.context.createBufferSource()
-      sourceNode.buffer = track.buffer
-      sourceNode.connect(track.gain)
-      sourceNode.start(startAt, offset)
-      track.sourceNode = sourceNode
-    }
+    // timing, eliminating any inter-track drift at the source.  Rounding to
+    // whole samples keeps consecutive segments of a track seamless.
+    const startAt = this._toFrames(musicStartAt) / this.context.sampleRate
+    this._playbackOffset = this._toFrames(
+      Math.max(0, Math.min(this._playbackOffset, this._duration)),
+    ) / this.context.sampleRate
 
     this._contextTimeAtStart = startAt
     this._isPlaying = true
+
+    for (const track of this.tracks.values()) {
+      this._releaseSourceNodes(track)
+      // Silence flows naturally through the persistent gain/analyser chain once
+      // a track that is shorter than the others runs out of segments.
+      for (const segment of track.segments) this._scheduleSegment(track, segment)
+    }
+
+    this._watchBuffer()
   }
 
   pause(): void {
     if (!this._isPlaying) return
     this._playbackOffset = this.getCurrentTime()
     this._isPlaying = false
+    this._stopWatchingBuffer()
     this._contextTimeAtStart = 0
     this._clearCountInNodes()
     for (const track of this.tracks.values()) {
-      this._releaseSourceNode(track)
+      this._releaseSourceNodes(track)
     }
   }
 
   stop(): void {
     this._isPlaying = false
+    this._stopWatchingBuffer()
     this._playbackOffset = 0
     this._contextTimeAtStart = 0
     this._clearCountInNodes()
     for (const track of this.tracks.values()) {
-      this._releaseSourceNode(track)
+      this._releaseSourceNodes(track)
     }
   }
 
   seek(seconds: number): void {
-    // Seeking is synchronous and instant -- no buffering delay, no async events.
-    // The new offset is picked up by the next play() call.
+    // The new offset is picked up by the next play() call, which waits for the
+    // download when the target is not available yet.
     this._playbackOffset = Math.max(0, Math.min(seconds, this._duration))
     this._contextTimeAtStart = 0
   }
@@ -295,14 +307,23 @@ export class StemMixerPlayer {
   }
 
   async dispose(): Promise<void> {
+    this.downloader?.abort()
+    this.downloader = null
+    this.events = {}
+    this.failure = null
+    this.activeDecodes = 0
+    this.notifyLoadStep?.()
+    this.notifyLoadStep = null
+
     this._isPlaying = false
+    this._stopWatchingBuffer()
     this._playbackOffset = 0
     this._isReadyToPlay = false
     this._contextTimeAtStart = 0
     this._clearCountInNodes()
 
     for (const track of this.tracks.values()) {
-      this._releaseSourceNode(track)
+      this._releaseSourceNodes(track)
       track.gain.disconnect()
       track.analyser.disconnect()
     }
@@ -310,17 +331,254 @@ export class StemMixerPlayer {
     this.tracks.clear()
     this._duration = 0
 
-    if (this.context) {
-      await this.context.close()
-      this.context = null
+    const context = this.context
+    this.context = null
+    await context?.close()
+  }
+
+  private _onLoadStep(): void {
+    this._decodeAvailable()
+    this._updateDuration()
+
+    const buffered = this._bufferedSeconds()
+    if (this._duration > 0 && buffered > 0) {
+      this.events.onProgress?.(Math.min(1, buffered / this._duration))
+    } else if (this.downloader && this.downloader.totalBytes > 0) {
+      this.events.onProgress?.(this.downloader.receivedBytes / this.downloader.totalBytes)
+    }
+
+    this._checkBuffer()
+    this.notifyLoadStep?.()
+    this.notifyLoadStep = null
+  }
+
+  private _throwIfFailed(): void {
+    if (this.failure) throw this.failure.error
+  }
+
+  private _fail(error: unknown): void {
+    if (this.failure) return
+    this.failure = { error }
+    this.downloader?.abort()
+    if (this._isReadyToPlay) this.events.onError?.(error)
+    this.notifyLoadStep?.()
+    this.notifyLoadStep = null
+  }
+
+  /** Starts decoding whatever arrived, least advanced track first. */
+  private _decodeAvailable(): void {
+    const waiting = [...this.tracks.values()]
+      .filter((track) => !track.complete && !track.decoding)
+      .sort((a, b) => a.decodedFrames - b.decodedFrames)
+
+    for (const track of waiting) {
+      if (this.activeDecodes >= StemMixerPlayer.MAX_PARALLEL_DECODES) return
+      const work = this._nextDecode(track)
+      if (!work) continue
+
+      const context = this.context
+      track.decoding = true
+      this.activeDecodes += 1
+      work.then(
+        (segment) => {
+          if (this.context !== context) return
+          this.activeDecodes -= 1
+          track.decoding = false
+          if (segment.buffer) this._addSegment(track, segment.startFrame, segment.buffer)
+          this._onLoadStep()
+        },
+        (error: unknown) => {
+          if (this.context === context) this._fail(error)
+        },
+      )
     }
   }
 
-  private _releaseSourceNode(track: InternalTrack): void {
-    if (!track.sourceNode) return
-    try { track.sourceNode.stop() } catch { /* already stopped or never started */ }
-    track.sourceNode.disconnect()
-    track.sourceNode = null
+  private _nextDecode(
+    track: InternalTrack,
+  ): Promise<{ startFrame: number; buffer: AudioBuffer | null }> | null {
+    const { download } = track
+    const context = this.context
+    if (!context) return null
+
+    if (!download.reader) {
+      // Not Opus: nothing can be decoded before the whole file is there.
+      if (!download.complete) return null
+      if (track.segments.length > 0) {
+        track.complete = true
+        return null
+      }
+      // decodeAudioData takes ownership of its input, so give it a copy.
+      return context.decodeAudioData(download.wholeFile().slice().buffer)
+        .then((buffer) => ({ startFrame: 0, buffer }))
+    }
+
+    const segment = download.reader.takeSegment(
+      StemMixerPlayer.MIN_SEGMENT_SECONDS * OPUS_SAMPLE_RATE,
+      // Get every track started quickly before decoding long runs.
+      (track.segments.length === 0
+        ? StemMixerPlayer.MIN_BUFFER_SECONDS + 1
+        : StemMixerPlayer.MAX_SEGMENT_SECONDS) * OPUS_SAMPLE_RATE,
+    )
+    if (!segment) {
+      track.complete = download.complete
+      return null
+    }
+
+    return context.decodeAudioData(segment.file).then((decoded) => {
+      if (decoded.length !== segment.decodedFrames) {
+        // This browser trims or pads short files; decode the stem in one go.
+        download.reader = null
+        track.segments = []
+        track.decodedFrames = 0
+        this._releaseSourceNodes(track)
+        return { startFrame: 0, buffer: null }
+      }
+      if (segment.frames === 0) return { startFrame: segment.startFrame, buffer: null }
+      const buffer = new AudioBuffer({
+        length: segment.frames,
+        numberOfChannels: decoded.numberOfChannels,
+        sampleRate: decoded.sampleRate,
+      })
+      for (let channel = 0; channel < decoded.numberOfChannels; channel += 1) {
+        buffer.copyToChannel(
+          decoded.getChannelData(channel)
+            .subarray(segment.skipFrames, segment.skipFrames + segment.frames),
+          channel,
+        )
+      }
+      return { startFrame: segment.startFrame, buffer }
+    })
+  }
+
+  private _addSegment(track: InternalTrack, startFrame: number, buffer: AudioBuffer): void {
+    const segment = { startFrame, buffer }
+    track.segments.push(segment)
+    track.decodedFrames = startFrame + buffer.length
+    if (this._isPlaying) this._scheduleSegment(track, segment)
+  }
+
+  private _scheduleSegment(track: InternalTrack, segment: AudioSegment): void {
+    if (!this.context) return
+    const { sampleRate } = this.context
+    const { startFrame, buffer } = segment
+
+    let when = this._toFrames(this._contextTimeAtStart)
+      + startFrame - this._toFrames(this._playbackOffset)
+    // Audio that arrives late joins at the current position, staying in sync.
+    const earliest = Math.max(
+      this._toFrames(this._contextTimeAtStart),
+      Math.ceil((this.context.currentTime + 0.01) * sampleRate),
+    )
+    const skip = Math.max(0, earliest - when)
+    if (skip >= buffer.length) return
+    when += skip
+
+    const sourceNode = this.context.createBufferSource()
+    sourceNode.buffer = buffer
+    sourceNode.connect(track.gain)
+    sourceNode.start(when / sampleRate, skip / sampleRate)
+    track.sourceNodes.push(sourceNode)
+  }
+
+  private _toFrames(seconds: number): number {
+    return Math.round(seconds * (this.context?.sampleRate ?? OPUS_SAMPLE_RATE))
+  }
+
+  private _updateDuration(): void {
+    let duration = 0
+    for (const track of this.tracks.values()) {
+      const known = track.complete
+        ? track.decodedFrames / OPUS_SAMPLE_RATE
+        : track.download.durationSeconds
+      duration = Math.max(duration, known ?? 0, track.decodedFrames / OPUS_SAMPLE_RATE)
+    }
+    if (duration === this._duration) return
+    this._duration = duration
+    if (this._isReadyToPlay) this.events.onDurationChange?.(duration)
+  }
+
+  private _isFullyLoaded(): boolean {
+    return [...this.tracks.values()].every((track) => track.complete)
+  }
+
+  /** Position up to which every track can be heard. */
+  private _bufferedSeconds(): number {
+    let buffered = this._duration
+    for (const track of this.tracks.values()) {
+      if (!track.complete) buffered = Math.min(buffered, track.decodedFrames / OPUS_SAMPLE_RATE)
+    }
+    return buffered
+  }
+
+  private _canPlayFrom(seconds: number): boolean {
+    if (this._isFullyLoaded()) return true
+    if (!this.downloader) return false
+
+    // Without every duration the end of the score is still a guess.
+    for (const { complete, download } of this.tracks.values()) {
+      if (!complete && !download.complete && download.durationSeconds === null) return false
+    }
+
+    const remaining = this._duration - seconds
+    const ahead = this._bufferedSeconds() - seconds
+    if (ahead < Math.min(StemMixerPlayer.MIN_BUFFER_SECONDS, remaining)) return false
+    // On a connection slower than the music, wait until the rest of the download
+    // fits in the rest of the playback rather than stopping over and over.
+    return this.downloader.remainingSeconds * 1.1 <= remaining
+  }
+
+  private _watchBuffer(): void {
+    this._stopWatchingBuffer()
+    if (this._isFullyLoaded()) return
+    this.bufferTimer = window.setInterval(
+      () => this._checkBuffer(),
+      StemMixerPlayer.BUFFER_CHECK_INTERVAL_MS,
+    )
+    this._checkBuffer()
+  }
+
+  private _stopWatchingBuffer(): void {
+    if (this.bufferTimer !== null) {
+      clearInterval(this.bufferTimer)
+      this.bufferTimer = null
+    }
+    this._setBuffering(false)
+  }
+
+  private _checkBuffer(): void {
+    if (!this._isPlaying || !this.context || this.bufferTimer === null) return
+
+    const position = Math.max(this._playbackOffset, this.getCurrentTime())
+    if (this.isBuffering) {
+      if (this._canPlayFrom(position)) {
+        this._setBuffering(false)
+        void this.context.resume()
+      }
+    } else if (this._isFullyLoaded()) {
+      this._stopWatchingBuffer()
+    } else if (
+      this._bufferedSeconds() - position < StemMixerPlayer.STALL_THRESHOLD_SECONDS
+    ) {
+      // Suspending freezes the shared clock, so nothing needs rescheduling and
+      // the tracks cannot drift apart.
+      this._setBuffering(true)
+      void this.context.suspend()
+    }
+  }
+
+  private _setBuffering(buffering: boolean): void {
+    if (this.isBuffering === buffering) return
+    this.isBuffering = buffering
+    this.events.onBufferingChange?.(buffering)
+  }
+
+  private _releaseSourceNodes(track: InternalTrack): void {
+    for (const node of track.sourceNodes) {
+      try { node.stop() } catch { /* already stopped or never started */ }
+      node.disconnect()
+    }
+    track.sourceNodes = []
   }
 
   private _scheduleCountIn(startAt: number, beats: number, beatSeconds: number, beatsPerBar: number): void {

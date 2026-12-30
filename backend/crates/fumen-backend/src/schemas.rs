@@ -81,6 +81,7 @@ pub struct StemInfo {
     pub track_name: String,
     pub instrument_name: String,
     pub full_stem_url: String,
+    pub size_bytes: i64,
     pub duration_seconds: f64,
     pub drum_map: Option<Vec<DrumMapEntry>>,
 }
